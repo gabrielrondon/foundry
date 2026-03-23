@@ -1,6 +1,6 @@
 //! In-memory blockchain backend.
 use self::state::trie_storage;
-use super::executor::new_evm_with_inspector;
+use super::executor::new_eth_evm_with_inspector;
 use crate::{
     ForkChoice, NodeConfig, PrecompileFactory,
     config::PruneStateHistoryConfig,
@@ -156,7 +156,7 @@ pub const MIN_CREATE_GAS: u128 = 53000;
 pub type State = foundry_evm::utils::StateChangeset;
 
 /// A block request, which includes the Pool Transactions if it's Pending
-pub enum BlockRequest<T = FoundryTxEnvelope> {
+pub enum BlockRequest<T> {
     Pending(Vec<Arc<PoolTransaction<T>>>),
     Number(u64),
 }
@@ -1005,7 +1005,7 @@ impl<N: Network> Backend<N> {
     }
 
     /// Creates an EVM instance with optionally injected precompiles.
-    fn new_evm_with_inspector_ref<'db, I, DB>(
+    fn new_eth_evm_with_inspector_ref<'db, I, DB>(
         &self,
         db: &'db DB,
         env: &Env,
@@ -1017,7 +1017,7 @@ impl<N: Network> Backend<N> {
             + Inspector<OpContext<WrapDatabaseRef<&'db DB>>>,
         WrapDatabaseRef<&'db DB>: Database<Error = DatabaseError>,
     {
-        let mut evm = new_evm_with_inspector(WrapDatabaseRef(db), env, inspector);
+        let mut evm = new_eth_evm_with_inspector(WrapDatabaseRef(db), env, inspector);
         self.env.read().networks.inject_precompiles(evm.precompiles_mut());
 
         if let Some(factory) = &self.precompile_factory {
@@ -1161,7 +1161,7 @@ impl<N: Network> Backend<N> {
         let mut inspector = self.build_inspector();
 
         let env = self.build_call_env(request, fee_details, block_env);
-        let mut evm = self.new_evm_with_inspector_ref(state, &env, &mut inspector);
+        let mut evm = self.new_eth_evm_with_inspector_ref(state, &env, &mut inspector);
         let ResultAndState { result, state } = evm.transact(env.tx)?;
         let (exit_reason, gas_used, out) = match result {
             ExecutionResult::Success { reason, gas_used, output, .. } => {
@@ -1195,7 +1195,7 @@ impl<N: Network> Backend<N> {
             AccessListInspector::new(request.access_list.clone().unwrap_or_default());
 
         let env = self.build_call_env(request, fee_details, block_env);
-        let mut evm = self.new_evm_with_inspector_ref(state, &env, &mut inspector);
+        let mut evm = self.new_eth_evm_with_inspector_ref(state, &env, &mut inspector);
         let ResultAndState { result, state: _ } = evm.transact(env.tx)?;
         let (exit_reason, gas_used, out) = match result {
             ExecutionResult::Success { reason, gas_used, output, .. } => {
@@ -1458,7 +1458,7 @@ impl<N: Network> Backend<N> {
             }
 
             // Execute the transaction with the inspector
-            let mut evm = self.new_evm_with_inspector_ref(&cache_db, &env, &mut inspector);
+            let mut evm = self.new_eth_evm_with_inspector_ref(&cache_db, &env, &mut inspector);
             let result = evm.transact(tx_env.clone()).ok()?;
 
             // Build TraceResults from the inspector and execution result
@@ -1959,7 +1959,7 @@ impl<N: Network> Backend<N> {
     /// executes the transactions without writing to the underlying database
     pub async fn inspect_tx(
         &self,
-        tx: Arc<PoolTransaction>,
+        tx: Arc<PoolTransaction<FoundryTxEnvelope>>,
     ) -> Result<
         (InstructionResult, Option<Output>, u64, State, Vec<revm::primitives::Log>),
         BlockchainError,
@@ -1976,7 +1976,7 @@ impl<N: Network> Backend<N> {
 
         let db = self.db.read().await;
         let mut inspector = self.build_inspector();
-        let mut evm = self.new_evm_with_inspector_ref(&**db, &env, &mut inspector);
+        let mut evm = self.new_eth_evm_with_inspector_ref(&**db, &env, &mut inspector);
         let ResultAndState { result, state } = evm.transact(env.tx)?;
         let (exit_reason, gas_used, out, logs) = match result {
             ExecutionResult::Success { reason, gas_used, logs, output, .. } => {
@@ -2129,7 +2129,7 @@ where
 // Mining methods — generic over N: Network, with Foundry-associated-type bounds for now.
 impl<N: Network> Backend<N>
 where
-    Self: TransactionValidator,
+    Self: TransactionValidator<FoundryTxEnvelope>,
     N: Network<TxEnvelope = FoundryTxEnvelope, ReceiptEnvelope = FoundryReceiptEnvelope>,
 {
     /// Mines a new block and stores it.
@@ -2138,15 +2138,15 @@ where
     /// provide.
     pub async fn mine_block(
         &self,
-        pool_transactions: Vec<Arc<PoolTransaction>>,
-    ) -> MinedBlockOutcome {
+        pool_transactions: Vec<Arc<PoolTransaction<FoundryTxEnvelope>>>,
+    ) -> MinedBlockOutcome<FoundryTxEnvelope> {
         self.do_mine_block(pool_transactions).await
     }
 
     async fn do_mine_block(
         &self,
-        pool_transactions: Vec<Arc<PoolTransaction>>,
-    ) -> MinedBlockOutcome {
+        pool_transactions: Vec<Arc<PoolTransaction<FoundryTxEnvelope>>>,
+    ) -> MinedBlockOutcome<FoundryTxEnvelope> {
         let _mining_guard = self.mining.lock().await;
         trace!(target: "backend", "creating new block with {} transactions", pool_transactions.len());
 
@@ -2228,7 +2228,7 @@ where
 
                 // 2. Create EVM
                 let env_struct = Env::new(env.evm_env.clone(), Default::default(), env.networks);
-                let mut evm = new_evm_with_inspector(&mut **db, &env_struct, inspector);
+                let mut evm = new_eth_evm_with_inspector(&mut **db, &env_struct, inspector);
 
                 // 3. Inject precompiles (once, before the tx loop)
                 env.networks.inject_precompiles(evm.precompiles_mut());
@@ -2253,8 +2253,8 @@ where
                 executor.apply_pre_execution_changes().expect("pre-execution changes failed");
 
                 // 5. Per-tx loop
-                let mut included: Vec<Arc<PoolTransaction>> = Vec::new();
-                let mut invalid: Vec<Arc<PoolTransaction>> = Vec::new();
+                let mut included: Vec<Arc<PoolTransaction<FoundryTxEnvelope>>> = Vec::new();
+                let mut invalid: Vec<Arc<PoolTransaction<FoundryTxEnvelope>>> = Vec::new();
                 let mut transaction_infos: Vec<TransactionInfo> = Vec::new();
                 let mut transactions = Vec::new();
                 let mut bloom = Bloom::default();
@@ -2602,7 +2602,7 @@ where
     pub async fn reorg(
         &self,
         depth: u64,
-        tx_pairs: HashMap<u64, Vec<Arc<PoolTransaction>>>,
+        tx_pairs: HashMap<u64, Vec<Arc<PoolTransaction<FoundryTxEnvelope>>>>,
         common_block: Block,
     ) -> Result<(), BlockchainError> {
         self.rollback(common_block).await?;
@@ -2624,7 +2624,10 @@ where
     /// Creates the pending block
     ///
     /// This will execute all transaction in the order they come but will not mine the block
-    pub async fn pending_block(&self, pool_transactions: Vec<Arc<PoolTransaction>>) -> BlockInfo {
+    pub async fn pending_block(
+        &self,
+        pool_transactions: Vec<Arc<PoolTransaction<FoundryTxEnvelope>>>,
+    ) -> BlockInfo {
         self.with_pending_block(pool_transactions, |_, block| block).await
     }
 
@@ -2633,7 +2636,7 @@ where
     /// This will execute all transaction in the order they come but will not mine the block
     pub async fn with_pending_block<F, T>(
         &self,
-        pool_transactions: Vec<Arc<PoolTransaction>>,
+        pool_transactions: Vec<Arc<PoolTransaction<FoundryTxEnvelope>>>,
         f: F,
     ) -> T
     where
@@ -2672,7 +2675,7 @@ where
         }
 
         let env_struct = Env::new(env.evm_env.clone(), Default::default(), env.networks);
-        let mut evm = new_evm_with_inspector(&mut cache_db, &env_struct, inspector);
+        let mut evm = new_eth_evm_with_inspector(&mut cache_db, &env_struct, inspector);
 
         env.networks.inject_precompiles(evm.precompiles_mut());
         if let Some(factory) = &self.precompile_factory {
@@ -2895,7 +2898,7 @@ where
         &self,
         request: WithOtherFields<TransactionRequest>,
         fee_details: FeeDetails,
-        block_request: Option<BlockRequest>,
+        block_request: Option<BlockRequest<FoundryTxEnvelope>>,
         overrides: EvmOverrides,
     ) -> Result<(InstructionResult, Option<Output>, u128, State), BlockchainError> {
         self.with_database_at(block_request, |state, mut block| {
@@ -2919,7 +2922,7 @@ where
         &self,
         request: WithOtherFields<TransactionRequest>,
         fee_details: FeeDetails,
-        block_request: Option<BlockRequest>,
+        block_request: Option<BlockRequest<FoundryTxEnvelope>>,
         opts: GethDebugTracingCallOptions,
     ) -> Result<GethTrace, BlockchainError> {
         let GethDebugTracingCallOptions {
@@ -2951,8 +2954,11 @@ where
                             );
 
                             let env = self.build_call_env(request, fee_details, block);
-                            let mut evm =
-                                self.new_evm_with_inspector_ref(&cache_db, &env, &mut inspector);
+                            let mut evm = self.new_eth_evm_with_inspector_ref(
+                                &cache_db,
+                                &env,
+                                &mut inspector,
+                            );
                             let ResultAndState { result, state: _ } = evm.transact(env.tx)?;
 
                             drop(evm);
@@ -2981,8 +2987,11 @@ where
                             );
 
                             let env = self.build_call_env(request, fee_details, block);
-                            let mut evm =
-                                self.new_evm_with_inspector_ref(&cache_db, &env, &mut inspector);
+                            let mut evm = self.new_eth_evm_with_inspector_ref(
+                                &cache_db,
+                                &env,
+                                &mut inspector,
+                            );
                             let result = evm.transact(env.tx)?;
 
                             drop(evm);
@@ -3014,7 +3023,7 @@ where
 
                         let env = self.build_call_env(request, fee_details, block.clone());
                         let mut evm =
-                            self.new_evm_with_inspector_ref(&cache_db, &env, &mut inspector);
+                            self.new_eth_evm_with_inspector_ref(&cache_db, &env, &mut inspector);
                         let result = evm.transact(env.tx.clone())?;
                         let res = evm
                             .inspector_mut()
@@ -3032,7 +3041,7 @@ where
                 .with_tracing_config(TracingInspectorConfig::from_geth_config(&config));
 
             let env = self.build_call_env(request, fee_details, block);
-            let mut evm = self.new_evm_with_inspector_ref(&cache_db, &env, &mut inspector);
+            let mut evm = self.new_eth_evm_with_inspector_ref(&cache_db, &env, &mut inspector);
             let ResultAndState { result, state: _ } = evm.transact(env.tx)?;
 
             let (exit_reason, gas_used, out) = match result {
@@ -3066,7 +3075,7 @@ where
     /// Helper function to execute a closure with the database at a specific block
     pub async fn with_database_at<F, T>(
         &self,
-        block_request: Option<BlockRequest>,
+        block_request: Option<BlockRequest<FoundryTxEnvelope>>,
         f: F,
     ) -> Result<T, BlockchainError>
     where
@@ -3123,7 +3132,7 @@ where
         &self,
         address: Address,
         index: U256,
-        block_request: Option<BlockRequest>,
+        block_request: Option<BlockRequest<FoundryTxEnvelope>>,
     ) -> Result<B256, BlockchainError> {
         self.with_database_at(block_request, |db, _| {
             trace!(target: "backend", "get storage for {:?} at {:?}", address, index);
@@ -3140,7 +3149,7 @@ where
     pub async fn get_code(
         &self,
         address: Address,
-        block_request: Option<BlockRequest>,
+        block_request: Option<BlockRequest<FoundryTxEnvelope>>,
     ) -> Result<Bytes, BlockchainError> {
         self.with_database_at(block_request, |db, _| self.get_code_with_state(&db, address)).await?
     }
@@ -3151,7 +3160,7 @@ where
     pub async fn get_balance(
         &self,
         address: Address,
-        block_request: Option<BlockRequest>,
+        block_request: Option<BlockRequest<FoundryTxEnvelope>>,
     ) -> Result<U256, BlockchainError> {
         self.with_database_at(block_request, |db, _| self.get_balance_with_state(db, address))
             .await?
@@ -3160,7 +3169,7 @@ where
     pub async fn get_account_at_block(
         &self,
         address: Address,
-        block_request: Option<BlockRequest>,
+        block_request: Option<BlockRequest<FoundryTxEnvelope>>,
     ) -> Result<TrieAccount, BlockchainError> {
         self.with_database_at(block_request, |block_db, _| {
             let db = block_db.maybe_as_full_db().ok_or(BlockchainError::DataUnavailable)?;
@@ -3180,7 +3189,7 @@ where
     pub async fn get_nonce(
         &self,
         address: Address,
-        block_request: BlockRequest,
+        block_request: BlockRequest<FoundryTxEnvelope>,
     ) -> Result<u64, BlockchainError> {
         if let BlockRequest::Pending(pool_transactions) = &block_request
             && let Some(value) = get_pool_transactions_nonce(pool_transactions, address)
@@ -3230,7 +3239,8 @@ where
             .position(|tx| tx.hash() == hash)
             .expect("transaction not found in block");
 
-        let pool_txs: Vec<Arc<PoolTransaction>> = block.body.transactions[..index]
+        let pool_txs: Vec<Arc<PoolTransaction<FoundryTxEnvelope>>> = block.body.transactions
+            [..index]
             .iter()
             .map(|tx| {
                 let pending_tx =
@@ -3270,7 +3280,7 @@ where
 
             let env_struct = Env::new(env.evm_env.clone(), Default::default(), env.networks);
             let mut evm_replay =
-                new_evm_with_inspector(&mut cache_db, &env_struct, inspector_replay);
+                new_eth_evm_with_inspector(&mut cache_db, &env_struct, inspector_replay);
 
             env.networks.inject_precompiles(evm_replay.precompiles_mut());
             if let Some(factory) = &self.precompile_factory {
@@ -3391,7 +3401,7 @@ where
                 tx_env.enveloped_tx = Some(target_tx.transaction.encoded_2718().into());
             }
 
-            let mut evm = self.new_evm_with_inspector_ref(&cache_db, &env, &mut inspector);
+            let mut evm = self.new_eth_evm_with_inspector_ref(&cache_db, &env, &mut inspector);
 
             let result = evm
                 .transact(tx_env.clone())
@@ -3448,7 +3458,7 @@ where
         &self,
         address: Address,
         keys: Vec<B256>,
-        block_request: Option<BlockRequest>,
+        block_request: Option<BlockRequest<FoundryTxEnvelope>>,
     ) -> Result<AccountProof, BlockchainError> {
         let block_number = block_request.as_ref().map(|r| r.block_number());
 
@@ -3730,7 +3740,7 @@ impl Backend<FoundryNetwork> {
     pub async fn simulate(
         &self,
         request: SimulatePayload,
-        block_request: Option<BlockRequest>,
+        block_request: Option<BlockRequest<FoundryTxEnvelope>>,
     ) -> Result<Vec<SimulatedBlock<AnyRpcBlock>>, BlockchainError> {
         self.with_database_at(block_request, |state, mut block_env| {
             let SimulatePayload {
@@ -3790,7 +3800,7 @@ impl Backend<FoundryNetwork> {
                         // prepare inspector to capture transfer inside the evm so they are
                         // recorded and included in logs
                         inspector = inspector.with_transfers();
-                        let mut evm= self.new_evm_with_inspector_ref(
+                        let mut evm= self.new_eth_evm_with_inspector_ref(
                             &cache_db,
                             &env,
                             &mut inspector,
@@ -3799,7 +3809,7 @@ impl Backend<FoundryNetwork> {
                         trace!(target: "backend", env=?env.evm_env, spec=?env.evm_env.spec_id(),"simulate evm env");
                         evm.transact(env.tx)?
                     } else {
-                        let mut evm = self.new_evm_with_inspector_ref(
+                        let mut evm = self.new_eth_evm_with_inspector_ref(
                             &cache_db,
                             &env,
                             &mut inspector,
@@ -4207,7 +4217,7 @@ impl Backend<FoundryNetwork> {
 
 /// Get max nonce from transaction pool by address.
 fn get_pool_transactions_nonce(
-    pool_transactions: &[Arc<PoolTransaction>],
+    pool_transactions: &[Arc<PoolTransaction<FoundryTxEnvelope>>],
     address: Address,
 ) -> Option<u64> {
     if let Some(highest_nonce) = pool_transactions
@@ -4223,10 +4233,10 @@ fn get_pool_transactions_nonce(
 }
 
 #[async_trait::async_trait]
-impl TransactionValidator for Backend<FoundryNetwork> {
+impl TransactionValidator<FoundryTxEnvelope> for Backend<FoundryNetwork> {
     async fn validate_pool_transaction(
         &self,
-        tx: &PendingTransaction,
+        tx: &PendingTransaction<FoundryTxEnvelope>,
     ) -> Result<(), BlockchainError> {
         let address = *tx.sender();
         let account = self.get_account(address).await?;
@@ -4236,7 +4246,7 @@ impl TransactionValidator for Backend<FoundryNetwork> {
 
     fn validate_pool_transaction_for(
         &self,
-        pending: &PendingTransaction,
+        pending: &PendingTransaction<FoundryTxEnvelope>,
         account: &AccountInfo,
         env: &Env,
     ) -> Result<(), InvalidTransactionError> {
@@ -4407,7 +4417,7 @@ impl TransactionValidator for Backend<FoundryNetwork> {
 
     fn validate_for(
         &self,
-        tx: &PendingTransaction,
+        tx: &PendingTransaction<FoundryTxEnvelope>,
         account: &AccountInfo,
         env: &Env,
     ) -> Result<(), InvalidTransactionError> {
@@ -4422,7 +4432,7 @@ impl TransactionValidator for Backend<FoundryNetwork> {
 /// Creates a `AnyRpcTransaction` as it's expected for the `eth` RPC api from storage data
 pub fn transaction_build(
     tx_hash: Option<B256>,
-    eth_transaction: MaybeImpersonatedTransaction,
+    eth_transaction: MaybeImpersonatedTransaction<FoundryTxEnvelope>,
     block: Option<&Block>,
     info: Option<TransactionInfo>,
     base_fee: Option<u64>,
